@@ -1,0 +1,244 @@
+#!/usr/bin/env python
+import re
+import socket
+import threading
+from collections import defaultdict
+
+usuarios = {}
+canais = defaultdict(list)
+
+def validar_nome(nome):
+    return re.match(r'^[a-zA-Z][a-zA-Z0-9_-]*$', nome) is not None
+
+class Conexao:
+    def __init__(self, conn, addr):
+        self.conn = conn
+        self.addr = addr
+        self.nickname = None
+        self.registered = False
+        self.buffer = b""
+        self.lock = threading.Lock()
+
+    def enviar(self, mensagem):
+        with self.lock:
+            try:
+                full_msg = (mensagem if isinstance(mensagem, bytes) 
+                          else mensagem.encode('utf-8')) + b'\r\n'
+                self.conn.sendall(full_msg)
+                print(f"[ENVIADO] {full_msg.decode('utf-8', errors='replace').strip()}")
+            except Exception as e:
+                print(f"Erro ao enviar: {e}")
+
+def _processar_linha(conexao, linha_bytes):
+    try:
+        try:
+            linha = linha_bytes.decode('utf-8').strip()
+        except UnicodeDecodeError:
+            linha = linha_bytes.decode('latin-1').strip()
+
+        if not linha:
+            return
+
+        print(f"[PROCESSANDO LINHA COMPLETA] {linha}")
+
+        if linha.startswith('PING'):
+            args = linha[5:].strip()
+            conexao.enviar(f":server PONG server :{args}")
+            return
+
+        partes = linha.split(' ')
+        comando = partes[0].upper()
+
+        if comando == 'NICK':
+            if len(partes) < 2:
+                conexao.enviar(":server 431 :No nickname given")
+                return
+
+            novo_nick = partes[1]
+            if not validar_nome(novo_nick):
+                conexao.enviar(f":server 432 * {novo_nick} :Erroneous nickname")
+                return
+
+            novo_nick_lower = novo_nick.lower()
+            if novo_nick_lower in usuarios:
+                if not conexao.nickname:
+                    conexao.enviar(f":server 433 * {novo_nick} :Nickname is already in use")
+                else:
+                    conexao.enviar(f":server 433 {conexao.nickname} {novo_nick} :Nickname is already in use")
+                return
+
+            if conexao.nickname:
+                antigo_nick = conexao.nickname
+                del usuarios[antigo_nick.lower()]
+                conexao.nickname = novo_nick
+                usuarios[novo_nick_lower] = conexao
+                for canal, membros in canais.items():
+                    if conexao in membros:
+                        for user in membros:
+                            if user != conexao:
+                                user.enviar(f":{antigo_nick} NICK {novo_nick}")
+                conexao.enviar(f":{antigo_nick} NICK {novo_nick}")
+            else:
+                conexao.nickname = novo_nick
+                usuarios[novo_nick_lower] = conexao
+                conexao.registered = True
+                conexao.enviar(f":server 001 {novo_nick} :Welcome")
+                conexao.enviar(f":server 422 {novo_nick} :MOTD File is missing")
+
+        elif comando == 'USER':
+            if len(partes) < 5:
+                conexao.enviar(":server 461 USER :Not enough parameters")
+                return
+
+            if not conexao.registered and conexao.nickname:
+                conexao.registered = True
+                conexao.enviar(f":server 001 {conexao.nickname} :Welcome to IRC")
+                conexao.enviar(f":server 002 {conexao.nickname} :Your host is localhost")
+                conexao.enviar(f":server 003 {conexao.nickname} :This server was created today")
+                conexao.enviar(f":server 004 {conexao.nickname} :localhost IRC-server")
+                conexao.enviar(f":server 422 {conexao.nickname} :MOTD File is missing")
+
+        elif comando == 'JOIN':
+            if not conexao.registered:
+                conexao.enviar(":server 451 :You have not registered")
+                return
+
+            if len(partes) < 2:
+                conexao.enviar(":server 461 JOIN :Not enough parameters")
+                return
+
+            canal = partes[1]
+            if not canal.startswith('#') or not validar_nome(canal[1:]):
+                conexao.enviar(f":server 403 {canal} :No such channel")
+                return
+
+            canal_lower = canal.lower()
+            if conexao not in canais[canal_lower]:
+                canais[canal_lower].append(conexao)
+                for user in canais[canal_lower]:
+                    user.enviar(f":{conexao.nickname} JOIN :{canal}")
+                membros = sorted([m.nickname for m in canais[canal_lower]], key=str.lower)
+                conexao.enviar(f":server 353 {conexao.nickname} = {canal} :{' '.join(membros)}")
+                conexao.enviar(f":server 366 {conexao.nickname} {canal} :End of /NAMES list.")
+
+        elif comando == 'PRIVMSG':
+            if not conexao.registered:
+                conexao.enviar(":server 451 :You have not registered")
+                return
+
+            if len(partes) < 3:
+                conexao.enviar(":server 461 PRIVMSG :Not enough parameters")
+                return
+
+            destinatario = partes[1]
+            mensagem = ' '.join(partes[2:]).lstrip(':')
+
+            if destinatario.startswith('#'):
+                canal_lower = destinatario.lower()
+                if canal_lower in canais:
+                    if conexao in canais[canal_lower]:
+                        for user in canais[canal_lower]:
+                            if user != conexao:
+                                user.enviar(f":{conexao.nickname} PRIVMSG {destinatario} :{mensagem}")
+                    else:
+                        conexao.enviar(f":server 404 {conexao.nickname} {destinatario} :Cannot send to channel")
+            else:
+                destinatario_lower = destinatario.lower()
+                if destinatario_lower in usuarios:
+                    usuarios[destinatario_lower].enviar(f":{conexao.nickname} PRIVMSG {destinatario} :{mensagem}")
+
+        elif comando == 'PART':
+            if not conexao.registered:
+                conexao.enviar(":server 451 :You have not registered")
+                return
+
+            if len(partes) < 2:
+                conexao.enviar(":server 461 PART :Not enough parameters")
+                return
+
+            canal = partes[1].lower()
+            if canal in canais and conexao in canais[canal]:
+                for user in canais[canal]:
+                    user.enviar(f":{conexao.nickname} PART {canal}")
+                canais[canal].remove(conexao)
+                if not canais[canal]:
+                    del canais[canal]
+
+        elif comando == 'QUIT':
+            return
+
+    except Exception as e:
+        print(f"Erro ao processar comando: {str(e)}")
+
+def lidar_com_cliente(conexao):
+    try:
+        print(f"Nova conexão de {conexao.addr}")
+        while True:
+            try:
+                dados = conexao.conn.recv(1024)
+                if not dados:
+                    break
+
+                conexao.buffer += dados
+                print(f"[BUFFER ACUMULADO] {conexao.buffer}")
+
+                while True:
+                    pos_rn = conexao.buffer.find(b'\r\n')
+                    pos_n = conexao.buffer.find(b'\n')
+
+                    if pos_rn == -1 and pos_n == -1:
+                        break
+
+                    pos = pos_rn if pos_rn != -1 else pos_n
+                    delimiter_len = 2 if pos_rn != -1 else 1
+
+                    linha = conexao.buffer[:pos]
+                    conexao.buffer = conexao.buffer[pos+delimiter_len:]
+
+                    if linha.strip():
+                        _processar_linha(conexao, linha)
+
+            except ConnectionResetError:
+                print(f"Cliente {conexao.addr} desconectou abruptamente")
+                break
+            except Exception as e:
+                print(f"Erro na conexão: {str(e)}")
+                break
+
+    finally:
+        if conexao.registered:
+            nick = conexao.nickname
+            for canal in list(canais.keys()):
+                if conexao in canais[canal]:
+                    for user in canais[canal]:
+                        if user != conexao:
+                            user.enviar(f":{nick} QUIT :Connection closed")
+                    canais[canal].remove(conexao)
+                    if not canais[canal]:
+                        del canais[canal]
+            usuarios.pop(nick.lower(), None)
+
+        try:
+            conexao.conn.close()
+        except:
+            pass
+
+def main():
+    servidor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    servidor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    servidor.bind(('0.0.0.0', 6667))
+    servidor.listen(5)
+    print("Servidor IRC iniciado na porta 6667...")
+
+    try:
+        while True:
+            conn, addr = servidor.accept()
+            conexao = Conexao(conn, addr)
+            threading.Thread(target=lidar_com_cliente, args=(conexao,), daemon=True).start()
+    except KeyboardInterrupt:
+        print("\nServidor encerrado pelo usuário.")
+    finally:
+        servidor.close()
+
+if __name__ == '__main__':
+    main()
